@@ -1,0 +1,5 @@
+__pycache__/
+.venv/
+iq_runs/
+gci_runs/
+*.bin
