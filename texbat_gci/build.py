@@ -2,32 +2,14 @@
 
 import argparse
 import json
-import math
 from pathlib import Path
 import re
 
 import numpy as np
-from PIL import Image
 
 from .files import run_directory, write_json
-
-BINS = 64
-BOUNDARY = 15_000
-
-
-def count_grid(iq):
-    normalized = (np.clip(iq, -BOUNDARY, BOUNDARY) + BOUNDARY) / (2 * BOUNDARY)
-    bins = np.floor(normalized * BINS).astype(int)
-    row = np.maximum(BINS - bins[:, 1], 1) - 1
-    col = np.minimum(bins[:, 0] + 1, BINS) - 1
-    counts = np.zeros((BINS, BINS), dtype=np.int64)
-    np.add.at(counts, (row, col), 1)
-    return counts
-
-
-def to_grayscale(counts, white_threshold):
-    ratio = np.clip(counts / white_threshold, 0, 1)
-    return np.floor(255 * ratio + 0.5).astype(np.uint8)
+from .images import BINS, BOUNDARY, add_build_options, save_gci, validate_build_options
+from .images import count_grid as count_grid, to_grayscale as to_grayscale
 
 
 def read_preamble(folder, entry, expected_count):
@@ -43,7 +25,7 @@ def read_preamble(folder, entry, expected_count):
     return iq
 
 
-def build(input_run, output_root, k, count, t):
+def build(input_run, output_root, k, count, t, a=1.0):
     input_run = input_run.resolve()
     with (input_run / "run_summary.json").open(encoding="utf-8") as stream:
         source = json.load(stream)
@@ -53,13 +35,14 @@ def build(input_run, output_root, k, count, t):
     if not isinstance(expected_count, int) or expected_count < 1:
         raise ValueError("Expected a positive I/Q count per preamble.")
     white = t * expected_count * k
-    output = run_directory(output_root, f"_k{k}_n{count}")
+    output = run_directory(output_root, f"_k{k}_n{count}_a{a:g}_t{t:g}")
     summary = {
         "schema_version": 1,
         "input_run": str(input_run),
         "k": k,
         "target_per_prn": count,
         "t": t,
+        "a": a,
         "white_threshold": white,
         "iq_pairs_per_preamble": expected_count,
         "axis_bounds": [-BOUNDARY, BOUNDARY],
@@ -75,27 +58,16 @@ def build(input_run, output_root, k, count, t):
         available = len(entries)
         actual = min(count, available // k)
         images = []
-        prn_dir = output / prn
-        if actual:
-            prn_dir.mkdir()
         for index in range(actual):
             group = entries[index * k : (index + 1) * k]
             iq = np.concatenate([read_preamble(input_run, entry, expected_count) for entry in group])
-            counts = count_grid(iq)
-            png = prn_dir / f"gci_{index + 1:04d}.png"
-            csv = png.with_name(png.stem + "_counts.csv")
-            Image.fromarray(to_grayscale(counts, white)).save(png)
-            np.savetxt(csv, counts, fmt="%d", delimiter=",")
+            image = save_gci(iq, output, prn, index + 1, boundary=BOUNDARY, white=white, a=a)
             times = [entry["start_sample"] / source["sample_rate_hz"] for entry in group]
             images.append({
-                "png": png.relative_to(output).as_posix(),
-                "counts": csv.relative_to(output).as_posix(),
+                **image,
                 "preambles": [entry["file"] for entry in group],
                 "start_seconds": times,
-                "gaps_seconds": [b - a for a, b in zip(times, times[1:])],
-                "iq_pairs": len(iq),
-                "nonempty_bins": int(np.count_nonzero(counts)),
-                "clipped_pairs": int(np.count_nonzero(np.any(np.abs(iq) > BOUNDARY, axis=1))),
+                "gaps_seconds": [later - earlier for earlier, later in zip(times, times[1:])],
             })
         remaining = available - actual * k
         reason = "insufficient_preambles" if actual < count else "target_reached"
@@ -118,17 +90,12 @@ def build(input_run, output_root, k, count, t):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_run", type=Path, help="Extraction directory containing run_summary.json")
-    parser.add_argument("--k", type=int, default=1, help="Preambles per GCI (default: 1)")
-    parser.add_argument("--count", type=int, required=True, help="Target number of GCIs per PRN")
-    parser.add_argument("--t", type=float, default=0.5, help="Fraction of total points giving white (default: 0.5)")
+    add_build_options(parser)
     parser.add_argument("--output-root", type=Path, default=Path("gci_runs"))
     args = parser.parse_args()
-    if args.k < 1 or args.count < 1:
-        parser.error("--k and --count must be positive integers.")
-    if not math.isfinite(args.t) or not 0 < args.t <= 1:
-        parser.error("--t must be in (0, 1].")
+    validate_build_options(parser, args)
     try:
-        build(args.input_run, args.output_root, args.k, args.count, args.t)
+        build(args.input_run, args.output_root, args.k, args.count, args.t, args.a)
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"GCI generation failed: {error}\n")
 
