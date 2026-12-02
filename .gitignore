@@ -3,3 +3,4 @@ __pycache__/
 iq_runs/
 gci_runs/
 *.bin
+model_runs/

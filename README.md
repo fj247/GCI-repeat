@@ -134,3 +134,63 @@ Linux/macOS 默认在输入目录（单文件时为其父目录）下写入 `gci
 - **论文依据**为公式 (9) 的 1 ms 平均相关、公式 (14) 的前导码组合、公式 (15)–(16) 的分箱与计数，以及 TEXBAT 实验的 I/Q 固定边界 ±15,000 和 64×64 网格。160 对是按一个 160 ms 前导码和每毫秒一对推导出的实现值。
 - **本工具的设置**包括捕获搜索格和峰判据、跟踪参数与失锁判据、按 PRN 和时间组成无重叠分组、定期扫描及用 `t` 做灰度映射。PRN 只能标识接收通道；将来处理攻击录波时，应先根据评估所用时间线划分样本，再进行带标签的分组。
 - 默认增益下，构图使用论文固定边界、原始整数计数及输入文件记录的 I/Q 幅值。作者实验是否额外转换 TEXBAT I/Q 幅值、训练张量采用何种缩放，仍待核实。
+
+## 4. 训练和评估 GCI-GANomaly
+
+模型模块 `gci_ganomaly` 独立读取构图产生的计数 CSV 和运行清单，训练时无需读取原始录波。在仓库根目录安装模型依赖：
+
+```powershell
+py -m pip install -r requirements-model.txt
+```
+
+`--device auto`（默认）会优先使用可用的 CUDA，否则使用 CPU。可以通过 `--device cpu` 在 Windows 上先验证流程。有 NVIDIA GPU 时按 [PyTorch 安装选项](https://pytorch.org/get-started/locally/) 安装支持 CUDA 的版本。论文报告使用 PyTorch 1.13.1，本工具使用 2.6 或更新版本，配置会记录实际版本。
+
+### 4.1 指定训练、验证和测试样本
+
+准备一个 UTF-8 的 `selection.csv`。`run` 填写包含构图 `run_summary.json` 的**单次 GCI 输出目录**。下面的路径是占位示例，使用时换成实际目录。可重复添加同一个集合和标签的行，以纳入多次构图。
+
+```csv
+split,label,run
+train,authentic,D:\GCI结果\真实训练集运行目录
+validation,authentic,D:\GCI结果\真实验证集运行目录
+validation,spoofed,D:\GCI结果\欺骗验证集运行目录
+test,authentic,D:\GCI结果\真实测试集运行目录
+test,spoofed,D:\GCI结果\欺骗测试集运行目录
+```
+
+如果只想试跑训练，保留表头和至少一行 `train,authentic,...` 即可。正式评估需要验证集和测试集各包含两类。只想给新样本打分时，可另建清单并使用 `test,unlabeled,...`。自采数据的已知标签须与构图模式一致。TEXBAT 标签按实际场景及时间段从外部确定。程序无法从 PRN 或 GCI 自动推断真实性。
+
+- 优先按源文件或录制时段划分。论文报告的比例为 **8:1:1**；在源文件大小不等时以避免数据泄漏为先，`prepare` 会打印各集合实际样本数。TEXBAT 的构图清单会回查原提取目录以确定原始录波路径，需保留该目录的 `run_summary.json`。
+- 需要在同一录波内划分时，可以加上 `start,end` 两列，两个值须同时填写。TEXBAT 用录波开头起算的秒数，自采数据用文件记录里的本地时间，写成如 `2023-09-25T13:04:24` 的 ISO 格式。不同集合只能使用明确且不相交的时间范围，GCI 的全部前导码都须完整落入该范围。若自采数据按攻击场景或采集批次组织，优先把整个场景或批次留在同一集合。
+- 同一清单内的所有 GCI 必须使用相同的数据集、固定边界、`k`、`a` 与每前导码点数。每张图保留 PRN 和来源时间供复查。构图用的 `t` 只影响 PNG，可变而不影响模型输入。
+
+```powershell
+py -m gci_ganomaly prepare .\selection.csv --output .\model_dataset.json
+```
+
+### 4.2 训练、评分和评估
+
+先做小批量的命令验证：
+
+```powershell
+py -m gci_ganomaly train .\model_dataset.json --epochs 1 --batch-size 2 --device cpu
+```
+
+默认完整训练使用 **100 个 epoch、batch size 128、Adam、学习率 0.0002**，直接运行 `py -m gci_ganomaly train .\model_dataset.json` 即可。训练只使用清单中的 `train,authentic`。输出中的 `config.json` 保存实际参数，`data_manifest.json` 保存样本清单，`losses.csv` 记录每个 epoch 的损失，`model.pt` 保存最终权重。日志会显示实际检查点路径。
+
+将训练日志的 `Checkpoint:` 路径填入下面的变量：
+
+```powershell
+$checkpoint = '.\model_runs\train\替换为实际运行目录\model.pt'
+py -m gci_ganomaly score .\model_dataset.json $checkpoint --split test --output .\scores.csv
+py -m gci_ganomaly evaluate .\model_dataset.json $checkpoint
+```
+
+`score` 可对兼容清单中的任意 `--split` 输出逐图余弦异常分数、平均重建误差和原图非空格重建误差。仅试跑训练时可选 `--split train`，确认权重能加载和打分。正式 `evaluate` 使用训练时的同一清单，在验证集取最大 F1 的阈值，再报告测试集的 AUC、准确率、TPR、FPR、F1 和混淆计数。默认按固定随机种子对测试两类做等量抽样，使用 `--unbalanced-test` 可报告全部测试样本。输出包括实际参与计算的分数 CSV 和 `metrics.json`。
+
+### 4.3 论文设定和复现约定
+
+- **按论文实现**：表 I 的编码器、解码器、第二编码器及潜变量 `256×1×1`；公式 (19)–(24) 的重建、潜变量余弦、判别器特征与异常评分；生成器损失权重 **50、1、1**；上述训练默认参数和按验证集 F1 选阈值。生成器按图 11 由首个编码器、解码器、第二编码器依次计算；公式 (20) 下方的潜变量表达式与图 11 不一致时，采用图与正文流程。
+- **模型输入约定**：直接读 64×64 整数计数。用 `x = 2*c/N - 1` 将每格计数 `c` 映射到解码器 Tanh 的范围，`N` 为本图总点数。训练输入不经过 PNG 灰度映射。实验按相同构图参数比较。
+- **表 I 判别器歧义的处理**：保留前四个卷积块和末层卷积参数，将末层输出通道从 256 改为 2。对两个 logits 直接计算交叉熵，以符合图 11 与公式 (23) 的原图／重建图二分类。公式 (21) 从倒数第二层取特征，计算每张原图特征与本批重建图平均特征的 L2 距离，再做批次平均。
+- **其他实现约定**：重建项取逐像素绝对误差的均值；余弦相似度用 `epsilon=1e-8`，输出数值限制在数学取值范围 `[0,2]`。两网络分别用 Adam，`betas=(0.5, 0.999)`，默认随机种子 42，采用 DCGAN 常用的正态初始化，LeakyReLU 负半轴斜率 0.2。每批先更新判别器，再固定判别器及其 BN 统计更新生成器。F1 并列时选择较高的阈值，按公式 (13) 使用严格大于阈值判为欺骗。小规模冒烟测试的轮数与批大小用于验证流程。
