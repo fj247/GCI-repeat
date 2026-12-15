@@ -4,3 +4,4 @@ iq_runs/
 gci_runs/
 *.bin
 model_runs/
+datasets/

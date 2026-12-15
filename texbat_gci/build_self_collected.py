@@ -49,9 +49,11 @@ def dat_records(path):
         yield current
 
 
-def load_preambles(path):
+def load_preambles(path, *, lines=None):
     valid, skipped = [], []
     for line, timestamp, fields in dat_records(path):
+        if lines is not None and line not in lines:
+            continue
         try:
             if len(fields) != 1:
                 raise ValueError("Expected one Preamble prompt IQ field.")
