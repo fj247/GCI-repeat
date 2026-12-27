@@ -28,6 +28,12 @@ def main():
     training.add_argument("--lr", type=float, default=0.0002)
     training.add_argument("--seed", type=int, default=42)
     training.add_argument("--output-root", type=Path, default=Path("model_runs") / "train")
+    training.add_argument("--validate", action="store_true",
+                          help="Score validation each epoch, save best.pt by ROC AUC and plot curves")
+    training.add_argument("--patience", type=int, default=0,
+                          help="Stop after this many epochs without meaningful AUC improvement (0 disables early stopping, positive enables validation)")
+    training.add_argument("--min-delta", type=float, default=0.005,
+                          help="Minimum cumulative AUC gain to reset patience (default: 0.005)")
     add_runtime(training)
 
     for name in ("score", "evaluate"):
@@ -50,6 +56,13 @@ def main():
         parser.error("--seed must be between 0 and 4294967295.")
     if args.command == "train" and (args.epochs < 1 or not math.isfinite(args.lr) or args.lr <= 0):
         parser.error("--epochs and --lr must be finite and positive.")
+    if args.command == "train":
+        if args.patience < 0:
+            parser.error("--patience must be zero or positive.")
+        if not 0 <= args.min_delta <= 1:
+            parser.error("--min-delta must be between 0 and 1.")
+        if args.patience:
+            args.validate = True
 
     try:
         if args.command == "prepare":

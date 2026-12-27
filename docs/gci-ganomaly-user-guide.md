@@ -331,7 +331,35 @@ py -m gci_ganomaly train $manifest --output-root (Join-Path $experiment 'train')
 | `--seed` | 训练初始化及批次打乱的种子，默认 **42**。比较不同构图设置时可先固定。不同硬件或依赖版本下不保证结果逐位一致。 |
 | `--output-root` | 训练输出的根目录。省略时使用仓库下的 `model_runs/train`。程序在该根目录内新建时间戳子目录。 |
 
-日志打印的 `Epoch 1/100` 是已完成的轮数，`G/D` 分别为生成器与判别器训练损失。训练结束会打印 `Checkpoint:` 及最终 `model.pt` 路径。需要细看三项生成器损失时打开 `losses.csv`，不要把训练损失当作测试准确率。当前版本只保存最终权重。
+日志打印的 `Epoch 1/100` 是已完成的轮数，`G/D` 分别为生成器与判别器训练损失。训练结束会打印 `Checkpoint:` 及最终 `model.pt` 路径。需要细看三项生成器损失时打开 `losses.csv`，不要把训练损失当作测试准确率。默认保存最终权重。
+
+#### 逐轮验证、选权重和早停
+
+已有环境先更新一次依赖，`uv pip install -r requirements-model.txt` 或 `python -m pip install -r requirements-model.txt`，其中 Matplotlib 用于导出曲线。以下示例适用于 Mac 或 Linux。将 `RUN` 设为一组已构图的数据目录，清单须同时包含带标签的正常和欺骗验证图。
+
+```bash
+RUN='datasets/20261225_090026_818383_texbat250_gci_dctf/gci_a32'
+MANIFEST="$RUN/model_dataset.mac.json"
+python -m gci_ganomaly train "$MANIFEST" --validate --device cpu --epochs 100 --batch-size 16 --lr 0.0002 --seed 42 --output-root "$RUN/train-validation"
+```
+
+把最后一级目录 `gci_a32` 改成 `dctf_1ms` 可以在对应清单上重复试验。Windows 的训练命令也支持相同选项。
+
+| 选项 | 用法 |
+|---|---|
+| `--validate` | 每轮打印验证 AUC、F1 和 FPR。出现 `*best` 时更新 `best.pt`。默认完整跑到 `--epochs`。 |
+| `--patience 20` | 自动开启逐轮验证，连续 20 轮没有足够的 AUC 提升时提前结束。默认 `0` 关闭早停。 |
+| `--min-delta 0.005` | AUC 相对上次重置等待计数的基准累计提高至少 0.005 即清零等待计数。设为 0 时任意严格提升都有效。始终保存实际最高 AUC 的权重，并列取最早轮次。 |
+
+可先查看 `training_curves.png` 中的 G、D、验证 AUC 和验证 F1。橙色虚线标出最高验证 AUC 所在轮次。`validation.csv` 记录每轮的阈值、AUC、F1、误报率等，按 `epoch` 与 `losses.csv` 对齐。`training_summary.json` 记录最佳轮和末轮。每轮 F1 使用该轮在验证集上重新选取的阈值。
+
+训练完成后，把 `TRAIN_DIR` 改成终端 `Training output` 打印的目录。保留两份评估结果，比较由验证 AUC 选出的权重和末轮权重。权重选择在查看测试结果前完成。
+
+```bash
+TRAIN_DIR="$RUN/train-validation/替换为实际时间戳"
+python -m gci_ganomaly evaluate "$MANIFEST" "$TRAIN_DIR/best.pt" --batch-size 16 --device cpu --output-root "$TRAIN_DIR/eval-best"
+python -m gci_ganomaly evaluate "$MANIFEST" "$TRAIN_DIR/model.pt" --batch-size 16 --device cpu --output-root "$TRAIN_DIR/eval-last"
+```
 
 ### 8.2 `score`：用已有权重逐图打分
 

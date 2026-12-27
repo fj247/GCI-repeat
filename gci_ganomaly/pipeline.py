@@ -1,6 +1,7 @@
 """Training, scoring and threshold-based evaluation."""
 
 import csv
+from contextlib import nullcontext
 from datetime import datetime
 import json
 from pathlib import Path
@@ -64,11 +65,44 @@ def train_batch(image, generator, discriminator, generator_optimizer, discrimina
     return [float(loss.detach()) for loss in (g_loss, d_loss, *losses)]
 
 
+def save_checkpoint(path, generator, discriminator, configuration, epoch, validation):
+    pending = path.with_suffix(".tmp")
+    try:
+        torch.save({
+            "version": CHECKPOINT_VERSION,
+            "generator": generator.state_dict(),
+            "discriminator": discriminator.state_dict(),
+            "config": configuration,
+            "epoch": epoch,
+            "validation": validation,
+        }, pending)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def validation_metrics(samples, generator, device, batch_size):
+    # Freeze batch normalization even when the validation set has a short final batch.
+    generator.eval()
+    try:
+        rows = score_samples(samples, generator, device, batch_size)
+    finally:
+        generator.train()
+    scores, labels = scores_and_labels(rows)
+    threshold, _ = choose_threshold(scores, labels)
+    return {"threshold": threshold, **test_metrics(scores, labels, threshold)}
+
+
 def train(args):
     manifest, digest = load_manifest(args.manifest)
     samples = [sample for sample in manifest["samples"] if sample["split"] == "train"]
     if not samples or any(sample["label"] != "authentic" for sample in samples):
         raise ValueError("Training requires at least one GCI and only authentic training inputs.")
+    validation = []
+    if args.validate:
+        validation = [s for s in manifest["samples"] if s["split"] == "validation"]
+        if {s["label"] for s in validation} != {"authentic", "spoofed"}:
+            raise ValueError("Per-epoch validation requires both authentic and spoofed validation samples with known labels.")
     device = runtime_device(args.device)
     torch.manual_seed(args.seed)
     loader = DataLoader(
@@ -85,6 +119,10 @@ def train(args):
         "manifest": str(args.manifest.resolve()),
         "feature_settings": manifest["settings"],
         "train_samples": len(samples),
+        "validation_samples": len(validation),
+        "select_by_validation_auc": args.validate,
+        "patience": args.patience,
+        "min_delta": args.min_delta,
         "device": str(device),
         "torch_version": str(torch.__version__),
         "epochs": args.epochs,
@@ -104,7 +142,18 @@ def train(args):
     write_json(directory / "config.json", configuration)
     write_json(directory / "data_manifest.json", manifest)
     print(f"Training output: {directory}", flush=True)
-    with (directory / "losses.csv").open("x", encoding="utf-8", newline="") as stream:
+    best = None
+    metrics = None
+    progress_auc = -np.inf
+    stale_epochs = 0
+    validation_log = nullcontext()
+    if validation:
+        validation_log = (directory / "validation.csv").open("x", encoding="utf-8", newline="")
+    with validation_log as log, (directory / "losses.csv").open("x", encoding="utf-8", newline="") as stream:
+        if validation:
+            fields = ["epoch", "threshold", "auc", "accuracy", "tpr", "fpr", "f1", "tp", "tn", "fp", "fn"]
+            validation_writer = csv.DictWriter(log, fieldnames=fields)
+            validation_writer.writeheader()
         writer = csv.writer(stream)
         writer.writerow(["epoch", "generator", "discriminator", "contextual", "encoding", "adversarial"])
         for epoch in range(1, args.epochs + 1):
@@ -117,16 +166,40 @@ def train(args):
             averages = totals / len(samples)
             writer.writerow([epoch, *averages])
             stream.flush()
-            print(f"Epoch {epoch}/{args.epochs}  G={averages[0]:.6g}  D={averages[1]:.6g}", flush=True)
+            message = f"Epoch {epoch}/{args.epochs}  G={averages[0]:.6g}  D={averages[1]:.6g}"
+            if validation:
+                metrics = validation_metrics(validation, generator, device, args.batch_size)
+                validation_writer.writerow({"epoch": epoch, **metrics})
+                log.flush()
+                auc = metrics["auc"]
+                message += f"  val_AUC={auc:.5f}  val_F1={metrics['f1']:.5f}  val_FPR={metrics['fpr']:.5f}"
+                # Keep the true maximum even when the gain is too small to reset patience.
+                if best is None or auc > best["auc"]:
+                    best = {"epoch": epoch, **metrics}
+                    save_checkpoint(directory / "best.pt", generator, discriminator, configuration, epoch, metrics)
+                    message += "  *best"
+                if auc > progress_auc and auc >= progress_auc + args.min_delta:
+                    progress_auc = auc
+                    stale_epochs = 0
+                else:
+                    stale_epochs += 1
+            print(message, flush=True)
+            if args.patience and stale_epochs >= args.patience:
+                print(f"Early stopping at epoch {epoch} after {stale_epochs} epochs without sufficient AUC gain.")
+                break
     checkpoint = directory / "model.pt"
-    pending = checkpoint.with_suffix(".tmp")
-    torch.save({
-        "version": CHECKPOINT_VERSION,
-        "generator": generator.state_dict(),
-        "discriminator": discriminator.state_dict(),
-        "config": configuration,
-    }, pending)
-    pending.replace(checkpoint)
+    save_checkpoint(checkpoint, generator, discriminator, configuration, epoch, metrics)
+    if best is not None:
+        write_json(directory / "training_summary.json", {
+            "best": best, "last": {"epoch": epoch, **metrics},
+            "stopped_early": epoch < args.epochs,
+        })
+        print(f"Best checkpoint (epoch {best['epoch']}, AUC={best['auc']:.5f}): {directory / 'best.pt'}")
+        try:
+            from .curves import plot_curves
+            plot_curves(directory, best["epoch"])
+        except (ImportError, OSError) as error:
+            print(f"Could not plot training curves: {error}. Metrics are available in the CSV files.")
     print(f"Checkpoint: {checkpoint}")
     return checkpoint
 
@@ -145,7 +218,8 @@ def load_generator(path, manifest, device):
 
 @torch.inference_mode()
 def score_samples(samples, model, device, batch_size):
-    loader = DataLoader(CountDataset(samples), batch_size=batch_size)
+    # Do not advance training's global RNG when running per-epoch validation.
+    loader = DataLoader(CountDataset(samples), batch_size=batch_size, generator=torch.Generator())
     rows = []
     position = 0
     for images in loader:

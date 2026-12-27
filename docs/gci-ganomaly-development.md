@@ -25,7 +25,7 @@ selection.csv → prepare → model_dataset.json
 | [`gci_ganomaly/data.py`](../gci_ganomaly/data.py) | 读构图摘要、校验样本来源、过滤时间、检查跨集合重复、加载计数矩阵。 | `prepare`、`samples_from_run`、`CountDataset` |
 | [`gci_ganomaly/model.py`](../gci_ganomaly/model.py) | 编码器、解码器、判别器、权重初始化、损失和异常分数。 | `Generator`、`Discriminator`、`generator_losses`、`anomaly_score` |
 | [`gci_ganomaly/pipeline.py`](../gci_ganomaly/pipeline.py) | 交替更新两个网络、保存与加载、评分、验证集选阈值、测试抽样和指标。 | `train_batch`、`train`、`run_inference`、`choose_threshold` |
-| [`requirements-model.txt`](../requirements-model.txt) | 独立的模型依赖。 | NumPy ≥1.24、PyTorch ≥2.6、scikit-learn ≥1.4 |
+| [`requirements-model.txt`](../requirements-model.txt) | 独立的模型依赖。 | NumPy ≥1.24、PyTorch ≥2.6、scikit-learn ≥1.4、Matplotlib ≥3.7 |
 
 **已验证范围。** 已在云端用作者发布的两份 DAT 生成的小批 GCI 跑通过数据准备、1 轮 CPU 训练、检查点重载、逐图评分、验证集选阈值和测试指标输出。另用已验证的 TEXBAT 计数检查了输入适配。尚未完成完整 D1/D2 或 TEXBAT 数据上的正式性能实验，现有结果用于确认实现可以运行。
 
@@ -144,7 +144,7 @@ L_D=\operatorname{CE}(\operatorname{logits}(x),0)
    +\operatorname{CE}(\operatorname{logits}(\hat x),1).
 $$
 
-这里的原图来自真实 GPS 的训练集。类别 1 是生成器的重建结果。真实或欺骗的外部标签只用于定义训练输入范围与评估目标，判别器的两类训练目标由原图和重建图自动构造。
+这里的原图来自真实 GPS 的训练集。类别 1 是生成器的重建结果。真实或欺骗的外部标签用于筛选训练输入、验证选模和评估。判别器的两类训练目标由原图和重建图自动构造。
 
 ### 4.3 推理分数
 
@@ -179,7 +179,7 @@ $$
 | 训练样本 | 仅 `train,authentic`；每轮打乱；保留尾批 | 真实样本训练来自论文；打乱与尾批处理为当前实现 |
 | 运行设备 | `auto` 优先用可用 CUDA，否则 CPU；支持显式选择 | 工程选择；CPU 最多使用 4 个 PyTorch 线程 |
 | 训练框架 | 当前依赖 PyTorch ≥2.6；云端冒烟使用 2.7.1 CPU | 论文报告 Python 3.10.13、PyTorch 1.13.1；本项目采用较新运行时并记录实际版本 |
-| 检查点 | 最后一个 epoch 保存一次 | 工程选择；当前训练不使用验证集挑选模型，也未实现优化器状态续训 |
+| 检查点 | 保存末轮，启用逐轮验证时另存最高验证 AUC 权重 | 本项目的模型选择策略。检查点用于推理和评估 |
 
 ### 5.3 训练产物与加载
 
@@ -191,8 +191,18 @@ $$
 | `data_manifest.json` | 本次所用样本清单的内容快照。接手时也应保留原始清单文件，评估校验的是字节级 SHA-256。 |
 | `losses.csv` | 每轮的 `generator`、`discriminator`、`contextual`、`encoding` 和 `adversarial`。生成器的三个分项各自写原始值，总损失另列。 |
 | `model.pt` | 版本字段、生成器和判别器的 state dict、训练配置。临时文件写完后换名为正式检查点。 |
+| `best.pt` | 逐轮验证时首次达到全程最高 ROC AUC 的权重。两种检查点都记录 `epoch` 和对应的 `validation`，保留旧检查点的加载方式。 |
+| `validation.csv` | 每轮验证的 AUC、阈值、准确率、TPR、FPR、F1、TP、TN、FP、FN。 |
+| `training_summary.json` | `best` 与 `last` 各自的轮次及验证指标，`stopped_early` 表示是否在训练上限之前结束。 |
+| `training_curves.png` | 生成器和判别器损失、验证 AUC 和 F1，虚线标记最佳轮次。 |
 
 加载时先用 `weights_only=True` 将检查点读到 CPU，核对版本与输入特征设置，再恢复生成器并置为评估态。评分设备由当前命令决定，可以用 CPU 读取原来在 GPU 上训练的权重。当前检查点可用于推理或评估，训练命令每次会重新初始化网络。[保存与加载代码](../gci_ganomaly/pipeline.py)
+
+### 5.4 逐轮验证和模型选择
+
+`--validate` 在每轮训练完成后调用 `validation_metrics`，临时将生成器切换到评估态。复用推理阶段的 `score_samples`、`choose_threshold` 和 `test_metrics` 对全部验证样本打分。此时使用冻结的批归一化统计，推理禁用梯度，评分加载器使用独立随机数发生器。验证后恢复生成器的训练态。只读取验证集的计数矩阵进行选模，验证集须同时包含正常和欺骗样本且全部有标签。
+
+最高 AUC 的记录与早停进度分别维护。首次验证建立基准，之后每当 AUC 严格超过历史最高值，就原子更新 `best.pt`。当 AUC 比上次重置耐心时的基准更高，且增量至少为 `--min-delta` 时更新基准并清零等待轮数。较小的提升可以累计。达到 `--patience` 指定的连续等待轮数后保存末轮并退出。默认耐心值 0 关闭早停。该机制和训练曲线属于本项目的实验扩展。[训练实现](../gci_ganomaly/pipeline.py) · [曲线实现](../gci_ganomaly/curves.py)
 
 ## 6. 评分、阈值和测试指标
 
@@ -204,7 +214,7 @@ $$
 
 ### 6.2 `evaluate` 用验证集选阈值
 
-正式评估要求清单字节的 SHA-256 与训练记录一致，两类标签在验证与测试中均存在。每张图先用相同的权重与输入变换计算分数。验证集用于选择阈值，训练过程不会读取其分数或标签。
+正式评估要求清单字节的 SHA-256 与训练记录一致，两类标签在验证与测试中均存在。每张图先用相同的权重与输入变换计算分数。评估时根据当前权重在验证集上的分数重新选择阈值。启用逐轮验证后，验证集还参与权重选择。测试集只用于最终评估。
 
 按第 III-C 节公式 (13)，使用 **$s(x)>\xi$ 时判为欺骗**。代码在验证集排序分数、枚举每个不同分数，以及略低于最小分数的候选点。这样可以覆盖阈值以下或以上的所有实际分类分割。最大 F1 并列时，取较高的候选阈值。以分数 `[0.1,0.2,0.3,0.3]`、标签 `[真实,真实,欺骗,欺骗]` 为例，程序选阈值 0.2，两条分数为 0.3 的记录都判为欺骗。分数相同的样本在严格大于判决下始终一起处理。
 

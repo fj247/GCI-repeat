@@ -178,6 +178,15 @@ py -m gci_ganomaly train .\model_dataset.json --epochs 1 --batch-size 2 --device
 
 默认完整训练使用 **100 个 epoch、batch size 128、Adam、学习率 0.0002**，直接运行 `py -m gci_ganomaly train .\model_dataset.json` 即可。训练只使用清单中的 `train,authentic`。输出中的 `config.json` 保存实际参数，`data_manifest.json` 保存样本清单，`losses.csv` 记录每个 epoch 的损失，`model.pt` 保存最终权重。日志会显示实际检查点路径。
 
+**逐轮验证与早停（本项目扩展）**  在训练命令末尾加 `--validate`，每轮用包含正常和欺骗样本的完整验证集计算 ROC AUC，按最高 AUC 保存 `best.pt`，并生成 `validation.csv`、`training_summary.json` 和 `training_curves.png`。最高 AUC 并列时保留最早一轮。默认跑满设定轮数，`model.pt` 始终对应最后完成的一轮。两份权重都支持下面的 `score` 和 `evaluate`。
+
+```bash
+# Mac 或 Linux，在项目根目录、已激活的模型环境中运行
+python -m gci_ganomaly train model_dataset.json --validate --epochs 100 --batch-size 16 --device cpu
+```
+
+可选的 `--patience 20 --min-delta 0.005` 会启用逐轮验证，在连续 20 轮未达到最小 AUC 提升时停止。验证集用于选权重和阈值，模型参数只由正常训练样本更新。测试集在 `evaluate` 阶段使用。详见[使用说明](docs/gci-ganomaly-user-guide.md)。
+
 将训练日志的 `Checkpoint:` 路径填入下面的变量：
 
 ```powershell
